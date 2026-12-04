@@ -1,0 +1,74 @@
+x-app: &app
+  build: .
+  image: visits-billing
+  environment:
+    DB__HOST: postgres
+    DB__PASSWORD: app
+    RABBITMQ__URL: amqp://guest:guest@rabbitmq:5672/
+    LOG_FORMAT: ${LOG_FORMAT:-text}  # json in production
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during first init a temporary server answers on the unix socket only.
+      test: ["CMD-SHELL", "pg_isready -U app -h 127.0.0.1"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.3-management-alpine
+    hostname: rabbitmq  # the data directory is named after the node; keep it stable across restarts
+    ports:
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The API does not depend on RabbitMQ at all.
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Outbox relay + Billing consumer. Waiting for the broker only spares a few restarts on the
+  # first start; if the broker goes away later the worker reconnects by itself.
+  worker:
+    <<: *app
+    command: python -m app.worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  rabbitmqdata:
