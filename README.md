@@ -72,16 +72,19 @@ Billing). `migrate` runs Alembic once before both.
 | The modules are separate | A Postgres schema each, no foreign key between them. `import-linter` fails CI if one module imports the other. Billing has its own model of the event; the exchange, routing key and queue names are settings (`RABBITMQ__...`), one value for both sides. |
 
 Delivery is at-least-once on both hops and the consumer is idempotent; together that is exactly one
-billing record per `VisitCompleted` event, and Visits emits one such event per visit.
+billing record per `VisitCompleted` event, and Visits emits one such event per visit. The exception is an
+event Billing cannot accept: it is dead-lettered and has no record until a person handles it.
 
 ## Decisions
 
 **"After event processing, the visit is completed."** I read it as: the request changes the status and
 writes the event atomically, Billing catches up asynchronously. The response says `completed` at
-once and the billing record appears a moment later. The other reading - the visit turns `completed`
-only when Visits consumes its own event - needs an intermediate state (a status the task does not
-list, or a pending row in an infrastructure table) and a consumer inside Visits: more moving parts
-for the same guarantees.
+once and the billing record appears a moment later. Two things in the task point to this reading:
+the event is named `VisitCompleted`, a fact that has already happened, and the first guarantee is
+"a completed visit always gets a billing record", which only makes sense if completion comes before
+billing. The other reading - the visit turns `completed` only when Visits consumes its own event -
+needs an intermediate state (a status the task does not list, or a pending row in an infrastructure
+table) and a consumer inside Visits: more moving parts for the same guarantees.
 
 **Completing a completed visit is 200, not 409.** A client that timed out cannot know whether its
 request went through; with an idempotent endpoint it retries. Scheduled, canceled and missed are 409.
@@ -128,6 +131,8 @@ pricing rule (`rate x hours`, exact arithmetic, half-up to cents) belongs to Bil
 - An event with bad data lands in `billing.visit-completed.dlq` and waits for a person. Any other
   failure is retried forever, so a bug in the handler that one event triggers holds the queue
   instead of losing events.
+- Dead-lettering is at-most-once (the quorum queue default): a dead letter can be lost if the broker
+  fails while moving it.
 - The relay stops a batch at the first failed publish: an event the broker keeps refusing (no
   binding, too large) holds the ones behind it until someone fixes the cause.
 - Published outbox rows are never deleted.
